@@ -1,3 +1,4 @@
+import type { Message } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
 /**
@@ -10,10 +11,8 @@ export function promptFirstRecorded(branch: readonly SessionEntry[]): boolean {
   return branch.some((entry) => entry.type === "custom" && entry.customType === PROMPT_FIRST_TYPE);
 }
 
-type Ordered = { role: string; stopReason?: unknown };
-
 /** Pi sends every assistant response except failed and interrupted ones. */
-function sentResponse(message: Ordered): boolean {
+function sentResponse(message: Message): boolean {
   return (
     message.role === "assistant" &&
     message.stopReason !== "error" &&
@@ -23,9 +22,7 @@ function sentResponse(message: Ordered): boolean {
 
 /**
  * The transcript with its first system message moved ahead of the user messages before it, or
- * `undefined` when nothing moves. `isUser` says whether a message reaches the provider as a user
- * message; transcripts that Pi has not converted yet hold shell output and other custom
- * messages under their own roles.
+ * `undefined` when nothing moves.
  *
  * Pi writes the system message that declares the prompt and the initial tools when the first
  * agent run starts. A shell command run before the first prompt is already in the transcript,
@@ -38,16 +35,15 @@ function sentResponse(message: Ordered): boolean {
  * Responses bind their thinking to the order they were answered in. A transcript with a sent
  * response moves its prompt only when `recorded` says its earlier requests already did.
  */
-export function promptFirst<T extends Ordered>(
-  messages: readonly T[],
+export function promptFirst(
+  messages: readonly Message[],
   recorded: boolean,
-  isUser: (message: T) => boolean = (message) => message.role === "user",
-): T[] | undefined {
+): Message[] | undefined {
   const index = messages.findIndex((message) => message.role === "system");
   const prompt = messages[index];
   if (index <= 0 || !prompt) return undefined;
   const leading = messages.slice(0, index);
-  if (!leading.every(isUser)) return undefined;
+  if (leading.some((message) => message.role !== "user")) return undefined;
   if (!recorded && messages.some(sentResponse)) return undefined;
   return [prompt, ...leading, ...messages.slice(index + 1)];
 }

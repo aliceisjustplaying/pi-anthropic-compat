@@ -38,7 +38,7 @@ async function fixture(t: TestContext, locked: Record<string, string> = {}) {
   let failApply = false;
   let waiting: (() => Promise<void>) | undefined;
   let version = "";
-  let output: string[] = [];
+  let output: readonly string[] = [];
   const styles: { color: string; text: string }[] = [];
   const terminal = { rows: 30, columns: 120 };
   const keys = getKeybindings();
@@ -323,6 +323,16 @@ test("encoded Space, remapped confirm, search spaces, focus, and themes", async 
       assert.match(lines.join("\n"), /escape(?:\/ctrl\+c)? discard/);
     }
   }
+  f.press("\u001b");
+});
+
+test("a shifted character sent as an xterm modifyOtherKeys sequence starts a search from the results", async (t) => {
+  const f = await fixture(t);
+  f.press("\u001b[B");
+  assert.doesNotMatch(f.output(), /^> N/m);
+  // Terminals without the Kitty keyboard protocol send Shift+N this way under modifyOtherKeys.
+  f.press("\u001b[27;2;78~");
+  assert.match(f.output(), /^> N/m);
   f.press("\u001b");
 });
 

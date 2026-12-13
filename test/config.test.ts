@@ -13,14 +13,17 @@ test("configuration defaults are opt-in and reject invalid ranges", () => {
     { maxSummaryTokens: 0 },
     { timeoutSeconds: 601 },
     { maxSummaryTokens: 1.5 },
-    { maxSummaryTokens: 1023 },
-    { maxSummaryTokens: 32769 },
+    { keepRecentTokens: -1 },
+    { keepRecentTokens: 200001 },
+    { keepRecentTokens: 1.5 },
   ]) {
     assert.throws(() => parseConfig(data));
   }
   assert.equal(parseConfig({ enabled: true }).enabled, true);
-  assert.equal(parseConfig({ maxSummaryTokens: 8192 }).maxSummaryTokens, 8192);
-  assert.equal(settingFields.length, 3);
+  assert.equal(DEFAULT_CONFIG.keepRecentTokens, 0);
+  assert.equal(parseConfig({ keepRecentTokens: 16000 }).keepRecentTokens, 16000);
+  assert.equal(parseConfig({ keepRecentTokens: 200000 }).keepRecentTokens, 200000);
+  assert.equal(settingFields.length, 4);
 });
 
 test("summaryInstructions accepts trimmed text or null and rejects other values", () => {
@@ -59,4 +62,57 @@ test("trusted project overrides, global defaults, and invalid project isolation"
   await writeFile(localFile, "invalid");
   assert.throws(() => loadConfig(root, true, agent));
   assert.doesNotThrow(() => loadConfig(root, false, agent));
+});
+
+test("endpoints add to and replace the default endpoint by URL", () => {
+  assert.deepEqual(DEFAULT_CONFIG.endpoints, {
+    "https://api.anthropic.com": { models: [], liveCheck: true },
+  });
+  const global = parseConfig({
+    endpoints: {
+      "https://api.anthropic.com/": { models: ["claude-opus-5-5", " claude-opus-5-5 "] },
+      "https://gateway.invalid/custom/conn_1/messages#": {
+        models: ["claude-haiku-5-5"],
+        liveCheck: false,
+      },
+    },
+  });
+  assert.deepEqual(global.endpoints, {
+    "https://api.anthropic.com": { models: ["claude-opus-5-5"], liveCheck: true },
+    "https://gateway.invalid/custom/conn_1/messages": {
+      models: ["claude-haiku-5-5"],
+      liveCheck: false,
+    },
+  });
+  // A later file replaces an entry for the same URL as a whole and keeps the others.
+  const project = parseConfig(
+    { endpoints: { "https://api.anthropic.com": { liveCheck: false } } },
+    global,
+  );
+  assert.deepEqual(project.endpoints["https://api.anthropic.com"], {
+    models: [],
+    liveCheck: false,
+  });
+  assert.deepEqual(
+    project.endpoints["https://gateway.invalid/custom/conn_1/messages"],
+    global.endpoints["https://gateway.invalid/custom/conn_1/messages"],
+  );
+  assert.deepEqual(parseConfig({ enabled: true }, global).endpoints, global.endpoints);
+});
+
+test("invalid endpoints are rejected", () => {
+  for (const endpoints of [
+    [],
+    "https://api.anthropic.com",
+    { "api.anthropic.com": {} },
+    { "ftp://api.anthropic.com": {} },
+    { "https://api.anthropic.com": null },
+    { "https://api.anthropic.com": { models: "claude-opus-5-5" } },
+    { "https://api.anthropic.com": { models: [""] } },
+    { "https://api.anthropic.com": { models: [1] } },
+    { "https://api.anthropic.com": { liveCheck: "no" } },
+    { "https://api.anthropic.com": {}, "https://api.anthropic.com/": {} },
+  ]) {
+    assert.throws(() => parseConfig({ endpoints }), /endpoint/i, JSON.stringify(endpoints));
+  }
 });

@@ -4,7 +4,9 @@ import {
   COMPACTION_BETA,
   CHECKPOINT_TYPE,
   checkpoint,
-  eligibleModel,
+  endpointFor,
+  nativeModel,
+  nativeSupport,
   parseSummary,
   referencedTools,
   DEFAULT_SUMMARY_INSTRUCTIONS,
@@ -14,12 +16,14 @@ import {
   toolDefinitions,
 } from "../extensions/anthropic-compat/protocol.ts";
 import { object, objects } from "../extensions/anthropic-compat/json.ts";
+import { DEFAULT_CONFIG, parseConfig } from "../extensions/anthropic-compat/config.ts";
 import {
   AnthropicRequestError,
   MAX_RETRIES,
   MAX_SERVER_DELAY_MS,
-  collectStream,
-  sendSummaryRequest,
+  STRICT_TOOL_LIMIT_MESSAGES,
+  StrictToolLimitError,
+  compactRequest,
   supportsCompaction,
   type RetryNotice,
 } from "../extensions/anthropic-compat/client.ts";
@@ -27,28 +31,61 @@ import { block, model, summaryResponse } from "./support/fixtures.ts";
 import { requireCompletedTools } from "../extensions/anthropic-compat/runtime.ts";
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 
-test("only documented direct Anthropic models are eligible", () => {
-  assert.equal(eligibleModel(model), true);
-  assert.equal(eligibleModel({ ...model, id: "claude-opus-5-5" }), true);
-  assert.equal(eligibleModel({ ...model, id: "claude-opus-5-5-preview" }), false);
-  assert.equal(eligibleModel({ ...model, id: "claude-sonnet-5-5" }), true);
-  assert.equal(eligibleModel({ ...model, id: "claude-sonnet-5-5-preview" }), false);
+test("the default endpoint serves every Anthropic Messages model on api.anthropic.com", () => {
+  const endpoints = DEFAULT_CONFIG.endpoints;
+  // No model list is built in: every model there is checked live.
+  for (const id of [model.id, "claude-opus-5-5", "claude-haiku-4-5", "claude-next-6"]) {
+    assert.equal(nativeSupport({ ...model, id }, endpoints), "live");
+  }
+  // The provider name does not matter, so a second provider with its own key qualifies.
+  assert.equal(nativeSupport({ ...model, provider: "anthropic-api" }, endpoints), "live");
   assert.equal(
-    eligibleModel({ ...model, id: "claude-opus-5-5", baseUrl: "https://proxy.invalid" }),
-    false,
+    nativeSupport({ ...model, baseUrl: "https://api.anthropic.com/" }, endpoints),
+    "live",
   );
-  assert.equal(eligibleModel({ ...model, id: "claude-opus-5-5", provider: "openrouter" }), false);
-  assert.equal(eligibleModel({ ...model, id: "claude-haiku-4-5" }), false);
-  assert.equal(eligibleModel({ ...model, id: "claude-haiku-5-5" }), true);
-  assert.equal(eligibleModel({ ...model, id: "claude-haiku-5-5-preview" }), false);
-  assert.equal(eligibleModel({ ...model, id: "claude-haiku-5-5", provider: "openrouter" }), false);
+  assert.equal(nativeSupport({ ...model, baseUrl: "https://proxy.invalid" }, endpoints), undefined);
   assert.equal(
-    eligibleModel({ ...model, id: "claude-haiku-5-5", baseUrl: "https://proxy.invalid" }),
-    false,
+    nativeSupport({ ...model, baseUrl: "https://api.anthropic.com.proxy.invalid" }, endpoints),
+    undefined,
   );
-  assert.equal(eligibleModel({ ...model, baseUrl: "https://proxy.invalid" }), false);
-  assert.equal(eligibleModel({ ...model, provider: "openrouter" }), false);
-  assert.equal(eligibleModel(undefined), false);
+  assert.equal(
+    nativeSupport({ ...model, baseUrl: "http://api.anthropic.com" }, endpoints),
+    undefined,
+  );
+  assert.equal(nativeSupport({ ...model, api: "openai-completions" }, endpoints), undefined);
+  assert.equal(nativeSupport({ ...model, baseUrl: "not a url" }, endpoints), undefined);
+  assert.equal(nativeSupport(undefined, endpoints), undefined);
+  assert.equal(nativeModel(model, endpoints), true);
+  assert.equal(nativeModel(model, {}), false);
+});
+
+test("configured endpoints match by origin and path prefix and list known models", () => {
+  const { endpoints } = parseConfig({
+    endpoints: {
+      "https://api.anthropic.com": { models: ["claude-opus-5-5"] },
+      "https://gateway.invalid/custom/conn_1/messages#": {
+        liveCheck: false,
+        models: ["claude-opus-5-5"],
+      },
+      "https://gateway.invalid/custom": {},
+    },
+  });
+  const at = (baseUrl: string, id = "claude-opus-5-5") =>
+    nativeSupport({ ...model, id, baseUrl }, endpoints);
+  assert.equal(at("https://api.anthropic.com"), "listed");
+  assert.equal(at("https://api.anthropic.com", "claude-haiku-5-5"), "live");
+  // A Pi base URL can end in a fragment or carry a query; neither affects matching.
+  assert.equal(at("https://gateway.invalid/custom/conn_1/messages#"), "listed");
+  assert.equal(at("https://gateway.invalid/custom/conn_1/messages?beta=true"), "listed");
+  assert.equal(at("https://gateway.invalid/custom/conn_1/messages/"), "listed");
+  // Without live checks, only listed models are served.
+  assert.equal(at("https://gateway.invalid/custom/conn_1/messages", "claude-haiku-5-5"), undefined);
+  // The longest matching path wins, and paths match whole segments.
+  assert.equal(at("https://gateway.invalid/custom/conn_2/messages", "claude-haiku-5-5"), "live");
+  assert.equal(at("https://gateway.invalid/customer/messages"), undefined);
+  assert.equal(at("https://gateway.invalid"), undefined);
+  assert.equal(at("https://gateway.invalid:8443/custom"), undefined);
+  assert.equal(endpointFor("https://gateway.invalid/custom/x", endpoints)?.liveCheck, true);
 });
 
 test("replay preserves all opaque fields and appends rather than replaces beta headers", () => {
@@ -287,18 +324,11 @@ test("summary accounting includes compaction iterations exactly once", () => {
   assert.throws(() => parseSummary({ ...response, usage: {} }, model), /JSON array/);
 });
 
-const SIGNED = JSON.stringify({
-  model: model.id,
-  system: [{ type: "text", text: "x-anthropic-billing-header: cch=abcde;" }],
-  messages: [{ role: "user", content: "Synthetic" }],
-  compaction: { type: "summarize" },
-});
-
 test("native HTTP calls preserve authentication without exposing response errors", async () => {
   const request = new Request("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: { "x-api-key": "test-only", "anthropic-beta": "existing-beta" },
-    body: SIGNED,
+    body: JSON.stringify({ model: model.id, messages: [{ role: "user", content: "Synthetic" }] }),
   });
   const signal = new AbortController().signal;
   let calls = 0;
@@ -309,17 +339,20 @@ test("native HTTP calls preserve authentication without exposing response errors
     calls++;
     if (outgoing.method === "GET")
       return Response.json({ capabilities: { compaction: { summarize: { supported: true } } } });
-    // The signed body is forwarded byte for byte.
-    assert.equal(await outgoing.text(), SIGNED);
+    const payload = object(await outgoing.json());
+    assert.deepEqual(object(payload["compaction"])["type"], "summarize");
+    assert.equal(payload["betas"], undefined);
     return Response.json(summaryResponse());
   };
   assert.equal(await supportsCompaction(request, model.id, signal, fetcher), true);
-  await sendSummaryRequest(request.clone(), signal, fetcher);
+  await compactRequest(request, 4096, signal, undefined, fetcher);
   assert.equal(calls, 2);
   await assert.rejects(
-    sendSummaryRequest(
-      new Request(request.url, { method: "POST", body: SIGNED }),
+    compactRequest(
+      new Request(request.url, { method: "POST", body: "{}" }),
+      4096,
       signal,
+      undefined,
       () => Promise.resolve(new Response("private error body", { status: 529 })),
       { baseDelayMs: 1 },
     ),
@@ -340,10 +373,12 @@ const unavailable = () =>
     { status: 529 },
   );
 
-function summaryCall(fetcher: typeof fetch, options: Parameters<typeof sendSummaryRequest>[3]) {
-  return sendSummaryRequest(
-    new Request("https://api.anthropic.com/v1/messages", { method: "POST", body: SIGNED }),
+function summaryCall(fetcher: typeof fetch, options: Parameters<typeof compactRequest>[5]) {
+  return compactRequest(
+    new Request("https://api.anthropic.com/v1/messages", { method: "POST", body: "{}" }),
+    4096,
     new AbortController().signal,
+    undefined,
     fetcher,
     options,
   );
@@ -458,9 +493,11 @@ test("compaction retries follow retry-after within Pi's limit and only for HTTP 
 
 test("aborting compaction cancels a pending retry", async () => {
   const controller = new AbortController();
-  const pending = sendSummaryRequest(
-    new Request("https://api.anthropic.com/v1/messages", { method: "POST", body: SIGNED }),
+  const pending = compactRequest(
+    new Request("https://api.anthropic.com/v1/messages", { method: "POST", body: "{}" }),
+    4096,
     controller.signal,
+    undefined,
     () => Promise.resolve(unavailable()),
     { baseDelayMs: 60000, onRetry: () => controller.abort() },
   );
@@ -504,66 +541,49 @@ test("unanswered tools cannot be compacted and completed pairs remain valid", ()
 test("malformed successful provider responses never expose raw response bodies", async () => {
   const request = new Request("https://api.anthropic.com/v1/messages", {
     method: "POST",
-    body: SIGNED,
+    body: "{}",
   });
   await assert.rejects(
-    sendSummaryRequest(request, new AbortController().signal, () =>
+    compactRequest(request, 4096, new AbortController().signal, undefined, () =>
       Promise.resolve(new Response("private fixture response", { status: 200 })),
     ),
     { message: "Anthropic returned an invalid JSON response. History was preserved." },
   );
 });
 
-test("streamed summaries are rebuilt into the non-streaming response shape", () => {
-  const events = [
-    { type: "message_start", message: { model: model.id, content: [], stop_reason: null } },
-    {
-      type: "content_block_start",
-      index: 0,
-      content_block: { ...block, content: "The synthetic " },
-    },
-    { type: "ping" },
-    {
-      type: "content_block_delta",
-      index: 0,
-      delta: { type: "compaction_delta", content: "project is Lantern." },
-    },
-    { type: "content_block_stop", index: 0 },
-    {
-      type: "message_delta",
-      delta: { stop_reason: "compaction" },
-      usage: object(summaryResponse()["usage"]),
-    },
-    { type: "message_stop" },
-  ];
-  const text = events
-    .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
-    .join("");
-  assert.deepEqual(parseSummary(collectStream(text), model).block, block);
-  assert.throws(() => collectStream('data: {"type":"error"}\n'), /streaming error/);
-});
-
-test("rejected requests name only the error identifiers, never provider text", async () => {
+test("strict tool limit rejections are recognized without exposing the provider message", async () => {
   const send = (status: number, body: string) =>
-    sendSummaryRequest(
-      new Request("https://api.anthropic.com/v1/messages", { method: "POST", body: SIGNED }),
+    compactRequest(
+      new Request("https://api.anthropic.com/v1/messages", { method: "POST", body: "{}" }),
+      4096,
       new AbortController().signal,
+      undefined,
       () => Promise.resolve(new Response(body, { status })),
     );
   const rejection = (type: string, message: string) =>
     JSON.stringify({ type: "error", error: { type, message: `${message} private detail` } });
+  for (const limit of STRICT_TOOL_LIMIT_MESSAGES) {
+    await assert.rejects(send(400, rejection("invalid_request_error", limit)), (error) => {
+      assert.ok(error instanceof StrictToolLimitError);
+      assert.equal(
+        error.message,
+        "Anthropic rejected the strict tool set (HTTP 400). History was preserved.",
+      );
+      return true;
+    });
+  }
   for (const [status, body, detail] of [
     [400, rejection("invalid_request_error", "prompt is too long"), " invalid_request_error"],
-    [400, rejection("api_error", "Too many strict tools ("), " api_error"],
+    [400, rejection("api_error", STRICT_TOOL_LIMIT_MESSAGES[1]), " api_error"],
     [400, "private non-JSON body", ""],
     [
       413,
-      rejection("invalid_request_error", "The compiled grammar is too large"),
+      rejection("invalid_request_error", STRICT_TOOL_LIMIT_MESSAGES[0]),
       " invalid_request_error",
     ],
   ] as const) {
     await assert.rejects(send(status, body), (error) => {
-      assert.ok(error instanceof AnthropicRequestError);
+      assert.ok(error instanceof Error && !(error instanceof StrictToolLimitError));
       assert.equal(
         error.message,
         `Anthropic request failed (HTTP ${status}${detail}). History was preserved.`,

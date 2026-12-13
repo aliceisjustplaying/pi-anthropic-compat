@@ -6,21 +6,115 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Fork
+## [0.0.30] - 2026-12-12
 
-- Merge upstream 0.0.19. Require Pi `>=1.5.0 <1.6.0`.
-- Carried from upstream, adapted to the fork's provider-neutral design: the `summaryInstructions`
-  setting, HTTP 529 retries with announced backoff, error type and code in failure messages,
-  tool definitions recorded with the checkpoint so replay can declare tools the signed block
-  removes, inline tools in the saved template, the cache breakpoint on summary requests, the
-  `compaction:cancelled` event, and recording the template only for the request Anthropic accepted.
-- Move the prompt ahead of a shell command that precedes the first prompt in the
-  `context_with_system` event instead of a provider wrapper, only while native compaction is on or
-  after the branch recorded the move.
-- Not carried: upstream's provider replacement (`registerProvider`), `tail.ts` keep-tail with
-  request-boundary records and the `keepRecentTokens` setting, the strict-tool summary downgrade
-  (the saved template already holds the tools Pi's own retry sent), and the live and packaged-CLI
-  tests with their release gate.
+### Changed
+
+- Require Pi `>=1.10.0 <1.11.0`.
+
+## [0.0.29] - 2026-12-11
+
+### Changed
+
+- Require Pi `>=1.9.1 <1.10.0`.
+
+## [0.0.28] - 2026-12-10
+
+### Changed
+
+- Require Pi `>=1.9.0 <1.10.0`.
+
+## [0.0.27] - 2026-12-05
+
+### Changed
+
+- Require Pi `>=1.8.0 <1.9.0`.
+
+### Fixed
+
+- In `/anthropic-settings`, typing a shifted character such as an uppercase letter or `:` while
+  the settings list has focus now starts a search. Terminals without the Kitty keyboard protocol,
+  such as xterm, tmux, the VS Code terminal, GNOME Terminal, and Apple Terminal, send these keys
+  as xterm `modifyOtherKeys` sequences, which the menu ignored.
+
+## [0.0.26] - 2026-12-05
+
+### Added
+
+- Add the file-only `endpoints` setting. It lists the Anthropic Messages endpoints where native
+  compaction runs, keyed by URL, with the models known to support it and whether to ask the
+  endpoint's Models API about other models. The built-in entry configures `https://api.anthropic.com`
+  with live checks, and a configuration file can replace it. A model listed for its endpoint skips
+  the Models API request before each native compaction.
+- Serve native compaction for every Anthropic Messages provider whose base URL matches a
+  configured endpoint, not only Pi's `anthropic` provider. A second `models.json` provider at
+  `https://api.anthropic.com` with its own API key now works next to a Claude subscription login.
+  A gateway that forwards native compaction, such as an OpenCode Console connection to an
+  Anthropic key, works once configured. The extension wraps such a provider's requests from the
+  first request that uses it, including a request sent while Pi is still starting the session.
+
+### Changed
+
+- Drop the built-in list of supported model IDs. The Models API now decides for every model on
+  `https://api.anthropic.com` that the configuration does not list, so a new Claude model works
+  without a new release. A model the Models API reports as unsupported, such as Haiku 4.5, now
+  shows a warning when native compaction is enabled, and Pi's ordinary compaction runs.
+
+## [0.0.25] - 2026-11-28
+
+### Changed
+
+- Require Pi `>=1.7.0 <1.8.0`.
+
+## [0.0.24] - 2026-11-26
+
+### Changed
+
+- Require Pi `>=1.6.1 <1.7.0`.
+
+### Fixed
+
+- Record a request as a native compaction boundary only after Anthropic accepts it. Pi 1.6.1 also
+  reports failed and retried attempts to extensions, so a strict tool set Anthropic rejected, or a
+  request that failed, was recorded as if Anthropic had accepted it.
+
+## [0.0.23] - 2026-11-20
+
+### Changed
+
+- Require Pi `>=1.6.0 <1.7.0`.
+
+## [0.0.22] - 2026-11-10
+
+### Changed
+
+- Require Pi `>=1.5.2 <1.6.0`. Pi 1.5.2 reaches Claude Fable 5.2 with a Claude subscription login,
+  so remove the `user-agent` override that 0.0.21 asked you to add to `models.json`.
+
+## [0.0.21] - 2026-11-10
+
+### Added
+
+- Native compaction supports Claude Fable 5.2 (`claude-fable-5-2`). With a Claude subscription
+  login, Pi 1.5.1 needs a `user-agent` override in `models.json` to reach the model. The README
+  shows it.
+
+## [0.0.20] - 2026-11-10
+
+### Changed
+
+- Require Pi `>=1.5.1 <1.6.0`.
+
+### Fixed
+
+- Keep-tail compaction no longer cancels with "No recorded safe boundary satisfies native tail
+  retention" in a session whose strict tool set Anthropic rejected two or more turns earlier.
+  Pi 1.5.1 sends such turns non-strict without another attempt, so they carry no rejection
+  diagnostic. The extension now reads the downgrade from the last recorded request, summarizes
+  the full history, and warns, as it does after a rejected turn.
+- After a native compaction, turns no longer send one rejected request before Pi gives up on
+  Anthropic message threads for the session. Anthropic does not continue a thread over a signed
+  summary, so the extension sends these turns complete from the start.
 
 ## [0.0.19] - 2026-11-04
 

@@ -139,6 +139,6 @@ test("Anthropic session settings restore on reload, stay isolated from new sessi
   await pendingRestart;
   assert.equal(current.enabled, true);
   assert.equal(current.summaryInstructions, instructions);
-  assert.equal(settingFields.length, 3);
+  assert.equal(settingFields.length, 4);
   assert.equal(settingFields.find((field) => field.id === "maxSummaryTokens")?.number?.max, 32768);
 });

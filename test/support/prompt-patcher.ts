@@ -41,12 +41,15 @@ export function resolveReplacementFile(configured: string, settingsPath: string)
  * name Pi's package directory use the patcher's `{piPackageDir}` placeholder, so they match the
  * Pi under test without rewriting. The source settings and rule files stay unchanged.
  * Returns the isolated rule path, or undefined when nothing applies to that provider and model.
+ * With `targetProvider`, the rules apply to that provider instead, such as a `models.json`
+ * provider that serves the same Anthropic models.
  */
 export async function isolatePromptPatcher(options: {
   sourceAgentDir: string;
   agentDir: string;
   provider: string;
   model: string;
+  targetProvider?: string;
 }): Promise<string | undefined> {
   const sourceSettings = join(options.sourceAgentDir, PATCHER_SETTINGS_FILE);
   if (!existsSync(sourceSettings)) return undefined;
@@ -64,7 +67,11 @@ export async function isolatePromptPatcher(options: {
   await writeFile(
     join(options.agentDir, PATCHER_SETTINGS_FILE),
     JSON.stringify({
-      providers: { [options.provider]: { models: { [options.model]: ISOLATED_REPLACEMENT_FILE } } },
+      providers: {
+        [options.targetProvider ?? options.provider]: {
+          models: { [options.model]: ISOLATED_REPLACEMENT_FILE },
+        },
+      },
     }),
   );
   return replacementPath;

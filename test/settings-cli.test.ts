@@ -25,7 +25,6 @@ for (const mode of ["regular", "fullscreen"]) {
         tuiMode: mode,
         quietStartup: true,
         defaultProjectTrust: "never",
-        enableInstallTelemetry: false,
         defaultProvider: "openai-codex",
         defaultModel: "gpt-6-astra",
       }),

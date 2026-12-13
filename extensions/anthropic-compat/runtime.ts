@@ -1,42 +1,107 @@
+// Pi resolves only the pi-ai root, `/compat`, `/oauth`, and `/providers/all` for installed
+// extensions. The `/api/*` subpaths are unavailable outside a development checkout.
+import { anthropicMessagesApi } from "@earendil-works/pi-ai/compat";
 import {
   getCurrentSystemMessage,
   getCurrentTools,
   normalizeContext,
+  type Api,
   type Message,
+  type Model,
   type SimpleStreamOptions,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
   convertToLlm,
+  buildSessionContext,
   type ExtensionAPI,
   type ExtensionContext,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { sendSummaryRequest, supportsCompaction } from "./client.ts";
+import {
+  STRICT_TOOL_LIMIT_MESSAGES,
+  StrictToolLimitError,
+  compactRequest,
+  supportsCompaction,
+} from "./client.ts";
 import type { Config } from "./config.ts";
 import { object, objects, type JsonObject } from "./json.ts";
 import {
+  BOUNDARY_TYPE,
   CHECKPOINT_TYPE,
   COMPACTION_CANCELLED_CHANNEL,
   TEMPLATE_TYPE,
   checkpoint,
-  eligibleModel,
+  endpointFor,
+  enforceThinking,
+  nativeModel,
+  nativeSupport,
   parseSummary,
   referencedTools,
   replay,
   summaryInstructions,
-  summaryPayload,
   template,
   toolDefinitions,
 } from "./protocol.ts";
 import { PROMPT_FIRST_TYPE, promptFirst, promptFirstRecorded } from "./prompt-order.ts";
 import { loadSessionConfig, registerSettings } from "./settings.ts";
+import {
+  REQUEST_TYPE,
+  bindingTemplate,
+  fingerprint,
+  messageHash,
+  prepareRetained,
+  requestBoundary,
+  selectTail,
+  type RetainedHistory,
+} from "./tail.ts";
 
-// This fork never replaces the `anthropic` provider. Another extension (for example
-// pi-black) may own it. Replay happens in `before_provider_request`, which Pi runs
-// inside the provider's `onPayload` chain before provider-specific transforms and
-// before the request body is serialized. Summary requests go through
-// `ctx.modelRegistry.streamSimple`, so they pass through the registered provider too.
+const anthropic = anthropicMessagesApi();
+
+/**
+ * Serialize a request through Pi's Anthropic adapter without sending it. With `nonStrict`, the
+ * first attempt is answered with a strict-tool-limit rejection, so Pi serializes its own retry
+ * with `strict: "prefer"` tools non-strict, exactly as it does for a rejected turn. Without such
+ * tools, Pi does not retry and the first serialization is already non-strict.
+ */
+async function prepareRequest(
+  model: Model<"anthropic-messages">,
+  context: TranscriptContext,
+  options: SimpleStreamOptions,
+  nonStrict = false,
+): Promise<Request> {
+  let prepared: Request | undefined;
+  let rejected = false;
+  await anthropic
+    .streamSimple(model, context, {
+      ...options,
+      maxRetries: 0,
+      fetch: (input, init) => {
+        prepared = new Request(input, init);
+        if (nonStrict && !rejected) {
+          rejected = true;
+          return Promise.resolve(
+            Response.json(
+              {
+                type: "error",
+                error: { type: "invalid_request_error", message: STRICT_TOOL_LIMIT_MESSAGES[1] },
+              },
+              { status: 400 },
+            ),
+          );
+        }
+        return Promise.reject(new Error("Native request prepared without transmission."));
+      },
+    })
+    .result();
+  options.signal?.throwIfAborted();
+  if (!prepared) throw new Error("Could not serialize the Anthropic compaction request.");
+  return prepared;
+}
+
+function anthropicModel(model: Model<Api>): model is Model<"anthropic-messages"> {
+  return model.api === "anthropic-messages";
+}
 
 /**
  * Reject tool calls that still await a result. Pi never sends an errored or aborted response,
@@ -58,6 +123,11 @@ export function requireCompletedTools(messages: readonly Message[]): void {
   if (pending.size > 0) throw new Error("Resolve pending tool calls before native compaction.");
 }
 
+/**
+ * The transcript Pi rebuilds after compaction: its snapshot of the current prompt and
+ * tools leads, followed by the retained messages. Serializing this shape, rather than
+ * the retained messages alone, proves the tail survives the compaction entry unchanged.
+ */
 /**
  * Current transcript tools the last turn request did not send. Pi hides them
  * from requests in codemode `only` mode. Pi hides only current tools, and a
@@ -115,6 +185,7 @@ export function compactedTranscript(
   const snapshot = getCurrentSystemMessage(whole);
   return normalizeContext({ messages: snapshot ? [snapshot, ...kept] : [...kept] });
 }
+
 export function activeCheckpoint(entries: readonly SessionEntry[]) {
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index];
@@ -144,202 +215,399 @@ export function activeTemplate(
   return undefined;
 }
 
-class SummaryCaptured extends Error {
-  constructor() {
-    super("Native summary captured.");
-  }
+/**
+ * Whether the last turn sent `strict: "prefer"` tools non-strict because Anthropic rejected the
+ * strict tool set. `serialized` holds the tools Pi declares strict when no rejection is known;
+ * the saved template holds the tools of the last request Anthropic accepted. Pi rejects once
+ * and then remembers the rejection for the session, so later turns carry no fallback diagnostic
+ * and only the recorded request shows the downgrade.
+ */
+export function strictToolsDowngraded(serialized: unknown, savedTemplate: JsonObject): boolean {
+  const name = (tool: JsonObject) => (typeof tool["name"] === "string" ? tool["name"] : undefined);
+  const sent = new Map(
+    (Array.isArray(savedTemplate["tools"]) ? objects(savedTemplate["tools"]) : []).map((tool) => [
+      name(tool),
+      tool,
+    ]),
+  );
+  return (Array.isArray(serialized) ? objects(serialized) : []).some((tool) => {
+    if (tool["strict"] !== true) return false;
+    const accepted = sent.get(name(tool));
+    return accepted !== undefined && accepted["strict"] !== true;
+  });
 }
 
-export function registerCompatibility(pi: ExtensionAPI, fetcher: typeof fetch = fetch): void {
+export function registerCompatibility(pi: ExtensionAPI, fetcher = fetch): void {
+  let context: ExtensionContext | undefined;
   let config: Config | undefined;
-  // Pi can serialize a turn twice: after a strict-tool-limit rejection it retries once with
-  // preferred strict tools non-strict. Only the template of the request Anthropic accepted is
-  // recorded, when `after_provider_response` reports success.
-  let record: ((ctx: ExtensionContext) => void) | undefined;
+  let transform: SimpleStreamOptions["onPayload"];
+  let transformModel: string | undefined;
 
   const configuration = (ctx: Parameters<typeof loadSessionConfig>[0]): Config => {
     config ??= loadSessionConfig(ctx);
     return config;
   };
   const reset = () => {
+    context = undefined;
     config = undefined;
-    record = undefined;
+    transform = undefined;
+    transformModel = undefined;
   };
-  pi.on("session_start", reset);
-  pi.on("session_shutdown", reset);
-
-  // Once a signed checkpoint exists, it replaces Pi's readable summary on the wire. The event
-  // returns messages verbatim, so a changed list keeps every system message where it is.
-  pi.on("context_with_system", (event, ctx) => {
-    if (!eligibleModel(ctx.model)) return;
-    const branch = ctx.sessionManager.getBranch();
-    const saved = activeCheckpoint(branch);
-    const messages = saved
-      ? event.messages.filter((message) => message.role !== "compactionSummary")
-      : event.messages;
-    // Agent turns lead with the prompt, as Pi sends them without an earlier shell command. A
-    // branch starts moving its prompt only while native compaction is on, and keeps its order
-    // once it has recorded the move.
-    const recorded = promptFirstRecorded(branch);
-    const ordered =
-      recorded || configuration(ctx).enabled
-        ? promptFirst(messages, recorded, (message) =>
-            convertToLlm([message]).every((converted) => converted.role === "user"),
-          )
-        : undefined;
-    if (ordered && !recorded) pi.appendEntry(PROMPT_FIRST_TYPE, { version: 1 });
-    return ordered ? { messages: ordered } : saved ? { messages } : undefined;
-  });
-
-  pi.on("before_provider_request", (event, ctx) => {
-    record = undefined;
-    const model = ctx.model;
-    if (!eligibleModel(model)) return undefined;
-    const payload = event.payload;
-    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return undefined;
-    const request = object(payload);
-    // Ignore requests for other models, such as nested calls by other extensions.
-    if (request["model"] !== model.id) return undefined;
-    if (configuration(ctx).enabled) {
-      const next = template(request);
-      record = (current) => {
-        const saved = activeTemplate(current.sessionManager.getBranch(), model.id);
-        if (JSON.stringify(saved) !== JSON.stringify(next)) pi.appendEntry(TEMPLATE_TYPE, next);
-      };
+  // The endpoints of the session's configuration. An invalid configuration serves no model.
+  const endpointsOf = (ctx: ExtensionContext | undefined) => {
+    if (!ctx) return {};
+    try {
+      return configuration(ctx).endpoints;
+    } catch (_error) {
+      // Native compaction reports the invalid configuration when it starts.
+      return {};
     }
-    const saved = activeCheckpoint(ctx.sessionManager.getBranch());
-    return saved ? replay(request, saved) : undefined;
+  };
+  // Providers whose Anthropic Messages requests pass through `streamSimple` below. The built-in
+  // `anthropic` provider is registered while the extension loads, so Pi uses it from the first
+  // request. Another provider is registered once its selected model's base URL matches a
+  // configured endpoint. Pi applies a registration made after loading immediately, so the
+  // `context_with_system` handler registers it before the request that needs it.
+  const hooked = new Set<string>();
+  const hook = (ctx: ExtensionContext) => {
+    const model = ctx.model;
+    if (!model || model.api !== "anthropic-messages" || hooked.has(model.provider)) return;
+    if (!endpointFor(model.baseUrl, endpointsOf(ctx))) return;
+    hooked.add(model.provider);
+    pi.registerProvider(model.provider, { api: "anthropic-messages", streamSimple });
+  };
+  pi.on("session_start", (_event, ctx) => {
+    reset();
+    context = ctx;
+    hook(ctx);
+  });
+  pi.on("session_shutdown", reset);
+  pi.on("session_tree", (_event, ctx) => {
+    context = ctx;
+    transform = undefined;
+    transformModel = undefined;
+  });
+  pi.on("model_select", (_event, ctx) => {
+    context = ctx;
+    transform = undefined;
+    transformModel = undefined;
+    hook(ctx);
+  });
+  // The full-transcript event returns messages verbatim. A changed `context`
+  // result folds every later system message into the leading one,
+  // which changes the serialized `system` template after a checkpoint and
+  // breaks retained-history replay.
+  pi.on("context_with_system", (event, ctx) => {
+    context = ctx;
+    hook(ctx);
+    // The signed block replaces Pi's summary only in requests that pass through `streamSimple`.
+    if (
+      !ctx.model ||
+      !hooked.has(ctx.model.provider) ||
+      !nativeModel(ctx.model, endpointsOf(ctx)) ||
+      !activeCheckpoint(ctx.sessionManager.getBranch())
+    ) {
+      return;
+    }
+    return { messages: event.messages.filter((message) => message.role !== "compactionSummary") };
   });
 
-  pi.on("after_provider_response", (event, ctx) => {
-    const accepted = record;
-    record = undefined;
-    if (event.status >= 200 && event.status < 300) accepted?.(ctx);
-  });
+  function streamSimple(
+    model: Model<Api>,
+    messages: TranscriptContext,
+    options?: SimpleStreamOptions,
+  ): ReturnType<typeof anthropic.streamSimple> {
+    if (!anthropicModel(model)) throw new Error("Expected Anthropic Messages API.");
+    const turn = context;
+    let request = messages;
+    // Agent turns of this session lead with the prompt. Other extensions' nested calls keep
+    // their own order.
+    if (turn && options?.sessionId === turn.sessionManager.getSessionId()) {
+      const recorded = promptFirstRecorded(turn.sessionManager.getBranch());
+      const ordered = promptFirst(messages.messages, recorded);
+      if (ordered) {
+        if (!recorded) pi.appendEntry(PROMPT_FIRST_TYPE, { version: 1 });
+        request = normalizeContext({ messages: ordered });
+      }
+    }
+    // Pi can serialize a turn twice: after a strict-tool-limit rejection it retries once with
+    // preferred strict tools non-strict. Only the request Anthropic accepts is recorded.
+    let record: (() => void) | undefined;
+    // Anthropic rejects a message thread over a signed compaction block, and Pi then turns
+    // threads off for the session after one rejected request. Turns that replay a checkpoint
+    // are sent complete instead.
+    const replaysCheckpoint =
+      turn !== undefined &&
+      nativeModel(model, endpointsOf(turn)) &&
+      options?.sessionId === turn.sessionManager.getSessionId() &&
+      activeCheckpoint(turn.sessionManager.getBranch()) !== undefined;
+    return anthropic.streamSimple(model, request, {
+      ...options,
+      ...(replaysCheckpoint ? { disableContinuation: true } : {}),
+      onPayload: async (payload, selected) => {
+        record = undefined;
+        const updated = await options?.onPayload?.(payload, selected);
+        const transformed = object(updated === undefined ? payload : updated);
+        const ctx = context;
+        if (!ctx || !nativeModel(model, endpointsOf(ctx))) return transformed;
+        // One-off summaries and other extensions' nested calls are not agent turns.
+        if (options?.sessionId !== ctx.sessionManager.getSessionId()) return transformed;
+        transform = options?.onPayload;
+        transformModel = model.id;
+        const branch = ctx.sessionManager.getBranch();
+        const nextTemplate = template(transformed);
+        const current = configuration(ctx);
+        const final = replay(
+          current.enabled && current.keepRecentTokens > 0
+            ? enforceThinking(transformed)
+            : transformed,
+          activeCheckpoint(branch),
+        );
+        const anchor = ctx.sessionManager.getLeafId();
+        record = () => {
+          const saved = activeTemplate(ctx.sessionManager.getBranch(), model.id);
+          if (JSON.stringify(saved) !== JSON.stringify(nextTemplate)) {
+            pi.appendEntry(TEMPLATE_TYPE, nextTemplate);
+          }
+          if (anchor) pi.appendEntry(REQUEST_TYPE, requestBoundary(final, anchor));
+        };
+        return final;
+      },
+      onResponse: async (response, selected) => {
+        // Pi also reports failed attempts here, before it retries or resends the request
+        // non-strict. Only a successful response means Anthropic accepted this request.
+        if (response.status >= 200 && response.status < 300) {
+          const accepted = record;
+          record = undefined;
+          accepted?.();
+        }
+        await options?.onResponse?.(response, selected);
+      },
+    });
+  }
+  hooked.add("anthropic");
+  pi.registerProvider("anthropic", { api: "anthropic-messages", streamSimple });
 
   pi.on("session_before_compact", async (event, ctx) => {
-    if (!eligibleModel(ctx.model)) return;
+    context = ctx;
+    const model = ctx.model;
+    if (model?.api !== "anthropic-messages") return;
     try {
-      if (!configuration(ctx).enabled) return;
-      const model = ctx.model;
+      const current = configuration(ctx);
+      if (!current.enabled || !nativeModel(model, current.endpoints)) return;
       const leaf = ctx.sessionManager.getLeafId();
       const session = ctx.sessionManager.getSessionId();
       const branch = ctx.sessionManager.getBranch();
       const saved = activeCheckpoint(branch);
-      const savedTemplate = activeTemplate(branch, model.id);
-      if (!savedTemplate) {
-        throw new Error(
-          "Run an Anthropic turn before compacting so final system instructions and tools can be captured.",
-        );
+      const currentTransform = transformModel === model.id ? transform : undefined;
+      const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+      if (!auth.ok) throw new Error("Anthropic authentication is unavailable.");
+      const requestModel = { ...model, baseUrl: auth.baseUrl ?? model.baseUrl };
+      const support = nativeSupport(requestModel, configuration(ctx).endpoints);
+      if (!support) {
+        throw new Error("The request endpoint is not configured for native compaction.");
       }
       const signal = AbortSignal.any([
         event.signal,
         AbortSignal.timeout(configuration(ctx).timeoutSeconds * 1000),
       ]);
       signal.throwIfAborted();
-      // Emulated keep-tail: summarize only what Pi's own split (compaction.keepRecentTokens)
-      // discards. Pi keeps entries from firstKeptEntryId verbatim after the summary.
-      // Signed thinking in kept messages no longer matches its original prefix, so
-      // Anthropic drops it by default; no prefix_mismatch_behavior is requested.
-      const { preparation } = event;
-      const transcript = convertToLlm(
-        [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages].filter(
-          (message) => message.role !== "compactionSummary",
-        ),
-      );
+      // An unlisted model is checked first, so a model without native compaction keeps Pi's
+      // compaction even in a session without a recorded turn. Listed models skip the request.
+      if (support === "live") {
+        const probe = await prepareRequest(
+          requestModel,
+          normalizeContext({
+            messages: [{ role: "user", content: "Capability check.", timestamp: 0 }],
+          }),
+          { ...auth, signal },
+        );
+        if (!(await supportsCompaction(probe, model.id, signal, fetcher))) {
+          ctx.ui.notify(
+            "This model does not support native compaction. Pi compaction remains available.",
+            "warning",
+          );
+          return;
+        }
+      }
+      const savedTemplate = activeTemplate(branch, model.id);
+      if (!savedTemplate) {
+        throw new Error(
+          "Run an Anthropic turn before compacting so final system instructions and tools can be captured.",
+        );
+      }
+      // Prompt and tool declarations travel as system messages inside the transcript.
+      const active = buildSessionContext(branch, leaf).messages;
       // Pi leaves tools it hides (codemode `only` mode) out of every request
       // after extensions see the transcript. The saved template lists the tools
       // the last turn sent, so the others are removed here as Pi removes them.
-      const hidden = hiddenTools(transcript, savedTemplate);
-      const messages = withoutHiddenTools(transcript, hidden);
-      if (!messages.some((message) => message.role === "user" || message.role === "assistant")) {
-        throw new Error("Nothing to summarize before the kept messages.");
-      }
-      const maxTokens = Math.min(configuration(ctx).maxSummaryTokens, model.maxTokens);
-      const level = pi.getThinkingLevel();
-
-      const instructions = summaryInstructions(
-        configuration(ctx).summaryInstructions,
-        event.customInstructions,
+      const transcript = convertToLlm(
+        saved ? active.filter((message) => message.role !== "compactionSummary") : active,
       );
-      // Serialize the summary request through the registered provider and send what comes out.
-      const attempt: {
-        response?: JsonObject;
-        /** The summary request before the registered provider's transform. */
-        payload?: JsonObject;
-        unsupported: boolean;
-        // The SDK reports any transport exception as "Connection error.", so keep the cause.
-        failure?: unknown;
-      } = { unsupported: false };
-      const options: SimpleStreamOptions = {
+      const hidden = hiddenTools(transcript, savedTemplate);
+      const visible = withoutHiddenTools(transcript, hidden);
+      // The summary request follows the turns' prompt order, so it matches their requests.
+      const messages = promptFirst(visible, promptFirstRecorded(branch)) ?? visible;
+      requireCompletedTools(messages);
+      const level = pi.getThinkingLevel();
+      const serializationOptions: SimpleStreamOptions = {
+        ...auth,
         signal,
-        sessionId: session,
-        maxRetries: 0,
-        maxTokens,
         ...(level === "off" ? {} : { reasoning: level }),
-        // Runs before the registered provider's own payload transform (for example
-        // pi-black's Claude Code system blocks), so they still apply afterward.
-        onPayload: (payload) => {
-          const result = object(payload);
-          for (const key of ["system", "tools", "thinking", "output_config"] as const) {
-            if (savedTemplate[key] === undefined) delete result[key];
-            else result[key] = savedTemplate[key];
-          }
-          const replayed = replay(result, saved);
-          if (replayed["model"] !== model.id) {
-            throw new Error("A provider transform changed the summary model.");
-          }
-          attempt.payload = replayed;
-          return summaryPayload(replayed, maxTokens, instructions);
-        },
-        // The registered provider's fetch wrapper (for example pi-black's cch patch)
-        // calls this transport last, with the final headers and body.
-        fetch: async (input, init) => {
-          try {
-            const request = new Request(input, init);
-            if (!(await supportsCompaction(request, model.id, signal, fetcher))) {
-              attempt.unsupported = true;
-            } else {
-              attempt.response = await sendSummaryRequest(request, signal, fetcher, {
-                onRetry: ({ attempt: retry, maxRetries, delayMs, reason }) => {
-                  ctx.ui.notify(
-                    `Native compaction failed (${reason}). Retrying in ${Math.ceil(delayMs / 1000)} s, attempt ${retry} of ${maxRetries}.`,
-                    "warning",
-                  );
-                },
-              });
+        maxTokens: Math.min(configuration(ctx).maxSummaryTokens, model.maxTokens),
+        onPayload: async (payload, selected) => {
+          const updated = await currentTransform?.(payload, selected);
+          const result = object(updated === undefined ? payload : updated);
+          if (!currentTransform) {
+            for (const key of ["system", "tools", "thinking", "output_config"] as const) {
+              if (savedTemplate[key] === undefined) delete result[key];
+              else result[key] = savedTemplate[key];
             }
-          } catch (error) {
-            attempt.failure = error;
           }
-          throw new SummaryCaptured();
+          return configuration(ctx).keepRecentTokens > 0 ? enforceThinking(result) : result;
         },
       };
-      const result = await ctx.modelRegistry
-        .streamSimple(model, normalizeContext({ messages }), options)
-        .result();
-      signal.throwIfAborted();
-      const { response, unsupported, failure } = attempt;
-      if (unsupported) {
-        ctx.ui.notify(
-          "This model does not support native compaction. Pi compaction remains available.",
-          "warning",
+      // The retained tail must be checked against the tools Pi will send after
+      // compaction, which come from the compacted snapshot. Saved tools would
+      // hide a tool change and let a billed summary strand the conversation.
+      const tailSerializationOptions: SimpleStreamOptions = {
+        ...serializationOptions,
+        onPayload: async (payload, selected) => {
+          const result = object(await serializationOptions.onPayload?.(payload, selected));
+          if (!currentTransform) {
+            const serialized = object(payload)["tools"];
+            if (serialized === undefined) delete result["tools"];
+            else result["tools"] = serialized;
+          }
+          return result;
+        },
+      };
+      // Serialize without transmission, then select only a proven earlier request.
+      const serialize = async (nonStrict: boolean) => {
+        // The tools Pi declares before any transform, from the first (strict) attempt.
+        let piTools: unknown;
+        const request = await prepareRequest(
+          requestModel,
+          normalizeContext({ messages }),
+          {
+            ...serializationOptions,
+            onPayload: async (payload, selected) => {
+              if (piTools === undefined) piTools = object(payload)["tools"] ?? null;
+              return serializationOptions.onPayload?.(payload, selected);
+            },
+          },
+          nonStrict,
         );
-        return;
+        const payload = replay(object(await request.clone().json()), saved);
+        if (payload["model"] !== model.id) {
+          throw new Error("A provider transform changed the summary model. History was preserved.");
+        }
+        return { request, payload, piTools };
+      };
+      // After Anthropic rejects the strict tool set, Pi sends later turns non-strict until it
+      // restarts, and then sends the strict set first again. Retained messages replay only
+      // behind the tools they were answered with, so such sessions compact the full history.
+      const strict = await serialize(false);
+      const rejectedStrict = strictToolsDowngraded(strict.piTools, savedTemplate);
+      let { request: whole, payload: wholePayload } = rejectedStrict
+        ? await serialize(true)
+        : strict;
+      const keepRecentTokens = configuration(ctx).keepRecentTokens;
+      const managedEffort = model.compat?.supportsMidConvoEffort === true;
+      let fullHistoryFallback = keepRecentTokens > 0 && rejectedStrict;
+      let selection =
+        keepRecentTokens > 0 && !rejectedStrict
+          ? selectTail(branch, leaf, wholePayload, keepRecentTokens, managedEffort)
+          : undefined;
+      let retained: RetainedHistory | undefined;
+      if (selection) {
+        const keptMessages = withoutHiddenTools(convertToLlm(selection.keptMessages), hidden);
+        requireCompletedTools(keptMessages);
+        const tailRequest = await prepareRequest(
+          requestModel,
+          compactedTranscript(messages, keptMessages),
+          tailSerializationOptions,
+        );
+        retained = prepareRetained(
+          selection.tail,
+          object(await tailRequest.json()),
+          selection.template,
+          selection.prefix.at(-1),
+          managedEffort,
+        );
       }
-      if (failure)
-        throw failure instanceof Error ? failure : new Error("Native compaction transport failed.");
-      if (!response) {
-        throw new Error(result.errorMessage ?? "Could not send the Anthropic compaction request.");
+      const summaryRequest = () =>
+        new Request(whole.url, {
+          method: "POST",
+          headers: whole.headers,
+          body: JSON.stringify(
+            selection ? { ...wholePayload, messages: selection.prefix } : wholePayload,
+          ),
+        });
+      const summarize = () =>
+        compactRequest(
+          summaryRequest(),
+          Math.min(configuration(ctx).maxSummaryTokens, model.maxTokens),
+          signal,
+          summaryInstructions(configuration(ctx).summaryInstructions, event.customInstructions),
+          fetcher,
+          {
+            onRetry: ({ attempt, maxRetries, delayMs, reason }) => {
+              ctx.ui.notify(
+                `Native compaction failed (${reason}). Retrying in ${Math.ceil(delayMs / 1000)} s, attempt ${attempt} of ${maxRetries}.`,
+                "warning",
+              );
+            },
+          },
+        );
+      let raw: JsonObject;
+      try {
+        raw = await summarize();
+      } catch (error) {
+        if (!(error instanceof StrictToolLimitError)) throw error;
+        // Follow Pi: retry once with preferred strict tools non-strict. Retained messages
+        // cannot follow the changed tools, so the retry summarizes the full history.
+        const downgraded = await serialize(true);
+        if (JSON.stringify(downgraded.payload) === JSON.stringify(wholePayload)) throw error;
+        whole = downgraded.request;
+        wholePayload = downgraded.payload;
+        if (selection) {
+          selection = undefined;
+          retained = undefined;
+          fullHistoryFallback = true;
+        }
+        raw = await summarize();
       }
-      const summary = parseSummary(response, model);
+      const result = parseSummary(raw, model);
       // Replay must declare every tool the block's net tool changes name.
-      const referenced = referencedTools(summary.block);
-      const referencedDefinitions = toolDefinitions(attempt.payload ?? {}, referenced);
+      const referenced = referencedTools(result.block);
+      const referencedDefinitions = toolDefinitions(
+        selection ? { ...wholePayload, messages: selection.prefix } : wholePayload,
+        referenced,
+      );
       if (referencedDefinitions.length !== referenced.length) {
         throw new Error(
           "The summary refers to a tool the summary request did not declare. History was preserved.",
         );
+      }
+      signal.throwIfAborted();
+      if (selection) {
+        const verification = await prepareRequest(
+          requestModel,
+          normalizeContext({ messages }),
+          serializationOptions,
+        );
+        const verifiedPayload = replay(object(await verification.json()), saved);
+        if (
+          fingerprint(bindingTemplate(verifiedPayload)) !==
+            fingerprint(bindingTemplate(wholePayload)) ||
+          messageHash(objects(verifiedPayload["messages"])) !==
+            messageHash(objects(wholePayload["messages"]))
+        ) {
+          throw new Error(
+            "System, tools, or history changed during compaction. The summary was not applied.",
+          );
+        }
       }
       if (
         ctx.sessionManager.getSessionId() !== session ||
@@ -348,18 +616,29 @@ export function registerCompatibility(pi: ExtensionAPI, fetcher: typeof fetch = 
       ) {
         throw new Error("The session changed during compaction. The summary was not applied.");
       }
-      const boundary = preparation.firstKeptEntryId;
+      // Full-history mode needs an empty boundary. Keep-tail mode points to the
+      // original first retained entry. Neither mode deletes historical entries.
+      if (fullHistoryFallback) {
+        ctx.ui.notify(
+          "Anthropic rejects this session's strict tool set, so native compaction summarized the full history instead of retaining recent messages.",
+          "warning",
+        );
+      }
+      if (!selection) pi.appendEntry(BOUNDARY_TYPE, { version: 1 });
+      const boundary = selection?.firstKeptEntryId ?? ctx.sessionManager.getLeafId();
+      if (!boundary) throw new Error("Could not record the compaction boundary.");
       return {
         compaction: {
-          summary: summary.summary,
+          summary: result.summary,
           firstKeptEntryId: boundary,
           tokensBefore: event.preparation.tokensBefore,
-          usage: summary.usage,
+          usage: result.usage,
           details: {
             type: CHECKPOINT_TYPE,
             version: 1,
             model: model.id,
-            block: summary.block,
+            block: result.block,
+            ...(retained ? { retained } : {}),
             ...(referencedDefinitions.length > 0 ? { tools: referencedDefinitions } : {}),
           },
         },
